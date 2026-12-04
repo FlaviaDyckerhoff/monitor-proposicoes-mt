@@ -1,57 +1,58 @@
-name: Monitor Proposições MT
-
+name: RECOVERY51070 no-send
 on:
   workflow_dispatch:
-    inputs:
-      controle03_force_latest:
-        description: 'Reenviar lote atual para Controle 03 sem email'
-        required: false
-        default: '0'
-
+permissions:
+  contents: read
 jobs:
-  monitorar:
+  collect:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
+    timeout-minutes: 12
     steps:
-      - name: Checkout do repositório
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Configurar Node.js
-        uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@v4
         with:
           node-version: '20'
-
-      - name: Instalar dependências
-        run: npm install
-
-      - name: Executar monitor
+      - name: Existing dependencies, isolated runner
+        run: npm install --ignore-scripts --no-audit --no-fund
+      - name: Collect without email or Radar write
         env:
-          EMAIL_REMETENTE:    ${{ secrets.EMAIL_REMETENTE }}
-          EMAIL_SENHA:        ${{ secrets.EMAIL_SENHA }}
-          EMAIL_DESTINO:      ${{ secrets.EMAIL_DESTINO }}
-          CONTROLE03_API_USER: ${{ secrets.CONTROLE03_API_USER }}
-          CONTROLE03_API_PASS: ${{ secrets.CONTROLE03_API_PASS }}
-          CONTROLE03_STATE_URL: ${{ secrets.CONTROLE03_STATE_URL }}
-          CONTROLE03_FORCE_LATEST: ${{ github.event.inputs.controle03_force_latest || '0' }}
-          SUPPRESS_EMAIL: ${{ github.event.inputs.controle03_force_latest == '1' && 'true' || '' }}
-          SKIP_EMAIL: ${{ github.event.inputs.controle03_force_latest == '1' && '1' || '' }}
-          ALMT_CLIENT_ID:     ${{ secrets.ALMT_CLIENT_ID }}
+          ALMT_CLIENT_ID: ${{ secrets.ALMT_CLIENT_ID }}
           ALMT_CLIENT_SECRET: ${{ secrets.ALMT_CLIENT_SECRET }}
-          ALMT_USERNAME:      ${{ secrets.ALMT_USERNAME }}
-          ALMT_PASSWORD:      ${{ secrets.ALMT_PASSWORD }}
-        run: node monitor.js
-
-      - name: Salvar estado atualizado no repositório
+          ALMT_USERNAME: ${{ secrets.ALMT_USERNAME }}
+          ALMT_PASSWORD: ${{ secrets.ALMT_PASSWORD }}
+          NO_STATE_UPDATE: '1'
+          FIRJAN_EMAIL_DISABLED: '1'
+          RECOVERY_DIR: ${{ github.workspace }}
+          TZ: America/Sao_Paulo
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          if [ ! -f estado.json ]; then
-            echo '{"proposicoes_vistas":[],"ultima_execucao":""}' > estado.json
-          fi
-          git add estado.json
-          git diff --staged --quiet || git commit -m "chore: atualiza estado [skip ci]"
-          git push
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          s=Path('monitor.js').read_text()
+          assert len(re.findall(r'async\s+function\s+enviarEmail\s*\(',s))==1
+          s=re.sub(r'(async\s+function\s+)enviarEmail(\s*\()',r'\1enviarEmail_PRODUCTION_DISABLED\2',s)
+          assert re.search(r'async\s+function\s+sincronizarRadar03\s*\(',s)
+          s=re.sub(r'(async\s+function\s+)sincronizarRadar03(\s*\()',r'\1sincronizarRadar03_PRODUCTION_DISABLED\2',s)
+          prefix="async function enviarEmail(items){require('fs').writeFileSync('CANDIDATOS.json',JSON.stringify({items,sent:false},null,2));console.log('RECOVERY_CAPTURED '+items.length+' NO_EMAIL');}\nasync function sincronizarRadar03(){console.log('RECOVERY_NO_RADAR_WRITE');}\n"
+          Path('monitor.recovery.js').write_text(prefix+s)
+          PY
+          sha256sum estado.json > baseline.sha256
+          set +e
+          NODE_OPTIONS="--require=$PWD/recovery-51070.cjs" timeout 600 node monitor.recovery.js > collection.log 2>&1
+          rc=$?
+          printf '{"exit":%s,"sent":false,"productionStateWritten":false}\n' "$rc" > RESULTADO.json
+          cat collection.log
+          exit "$rc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: recovery-51070-no-send
+          path: |
+            CANDIDATOS.json
+            RESULTADO.json
+            baseline.sha256
+            collection.log
+          retention-days: 7
